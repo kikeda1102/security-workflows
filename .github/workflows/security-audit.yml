@@ -95,9 +95,13 @@ jobs:
           # 渡さないと Claude GitHub App のトークンが使われ、上の permissions で権限を絞れない
           github_token: ${{ github.token }}
           prompt: /security-audit security-report.md
+          # --allowedTools は確認なしで使えるツールを決めるもので、ほかのツールを使えなくはしない。
+          # サブエージェントが裏で動くと、この Action は完了を待たずに終わり、レポートが書かれないため、
+          # --tools で使えるツール自体を絞る（anthropics/claude-code-action の Issue 1499）
           claude_args: |
             --model claude-opus-5-5
             --max-turns 80
+            --tools "Read,Glob,Grep,Write"
             --allowedTools "Read,Glob,Grep,Write"
             --disallowedTools "Bash,WebFetch,WebSearch"
 
