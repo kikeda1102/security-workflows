@@ -8,6 +8,10 @@ on:
         description: OSV-Scanner で調べるロックファイルのパス（リポジトリのルートから）
         type: string
         default: pnpm-lock.yaml
+      mode:
+        description: 点検の範囲。auto（変更に応じて決める）、diff（差分）、full（全体）
+        type: string
+        default: auto
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
         required: true
@@ -16,41 +20,64 @@ on:
 permissions: {}
 
 jobs:
-  # 変更のない週に同じ指摘の Issue を作らないよう、定期実行では直前 7 日間にコミットがあるときだけ点検する。
+  # 毎週は前回の点検からの差分を、月に 1 回は全体を点検する。前回点検したコミットは、点検 Issue のタイトルから取り出す。
+  # 点検を飛ばした回も成功になるため、実行履歴は使わない。Issue の本文は Claude が書き、
+  # リポジトリ内の文章に誘導されて偽の記録を書くおそれがあるため、ワークフローだけが作るタイトルを使う。
   # 依存パッケージの新しい脆弱性はコミットと関係なく見つかるため、Dependabot alerts で別に通知を受ける
-  check-changes:
+  decide-scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      issues: read
     outputs:
-      should-audit: ${{ steps.check.outputs.should-audit }}
+      scope: ${{ steps.decide.outputs.scope }}
+      base: ${{ steps.decide.outputs.base }}
     steps:
-      - name: Check recent commits
-        id: check
+      - name: Decide audit scope
+        id: decide
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
-          BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_SHA: ${{ github.sha }}
+          MODE: ${{ inputs.mode || 'auto' }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "should-audit=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          titles=$(gh api --paginate "repos/$REPO/issues?state=all&sort=created&direction=desc&per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .pull_request == null) | .title')
+          # 1 行を「年-月 種類 SHA」にする。新しい順に並ぶ
+          records=$(printf '%s\n' "$titles" |
+            sed -nE 's/^セキュリティ定期点検 ([0-9]{4}-[0-9]{2})-[0-9]{2}（(全体|差分)、([0-9a-f]{40})）$/\1 \2 \3/p')
+          base=$(printf '%s\n' "$records" | sed -n '1s/.* //p')
+          month=$(TZ=Asia/Tokyo date +%Y-%m)
+
+          # 記録がないときや、force push などで記録のコミットをたどれないときは全体を点検する
+          status=none
+          if [ -n "$base" ]; then
+            status=$(gh api "repos/$REPO/compare/$base...$HEAD_SHA" --jq .status) || status=none
           fi
-          since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
-          count=$(gh api "repos/$REPO/commits?sha=$BRANCH&since=$since&per_page=1" --jq 'length')
-          if [ "$count" -gt 0 ]; then
-            echo "should-audit=true" >> "$GITHUB_OUTPUT"
+
+          if [ "$MODE" = full ]; then
+            scope=full
+          elif [ "$status" = identical ]; then
+            scope=skip
+          elif [ "$status" != ahead ]; then
+            scope=full
+          elif [ "$MODE" = diff ]; then
+            scope=diff
+          elif printf '%s\n' "$records" | grep -q "^$month 全体 "; then
+            scope=diff
           else
-            echo "should-audit=false" >> "$GITHUB_OUTPUT"
+            scope=full
           fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "範囲: $scope（前回の記録: ${base:-なし}）"
 
   # Claude が動くジョブには読み取り権限しか与えない。
   # リポジトリ内の文章によるプロンプトインジェクションが起きても、書き込みや push ができないようにする
   audit:
-    needs: check-changes
-    if: needs.check-changes.outputs.should-audit == 'true'
+    needs: decide-scope
+    if: needs.decide-scope.outputs.scope != 'skip'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -59,6 +86,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       # 点検スキルは各リポジトリにコピーせず、このリポジトリのものを毎回読み込む
@@ -88,19 +116,38 @@ jobs:
             --output-file=osv-results.json
             --lockfile=${{ inputs.lockfile }}
 
+      # Claude には Bash を使わせないため、差分は先にファイルへ書き出す。
+      # ロックファイルは依存パッケージの検査で毎回全体を調べるため、差分から除く
+      - name: Write diff
+        if: needs.decide-scope.outputs.scope == 'diff'
+        env:
+          BASE_SHA: ${{ needs.decide-scope.outputs.base }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "起点: $BASE_SHA"
+            echo "終点: $HEAD_SHA"
+            echo
+            git diff --no-ext-diff --name-status "$BASE_SHA" "$HEAD_SHA"
+            echo
+            git diff --no-ext-diff --no-textconv "$BASE_SHA" "$HEAD_SHA" -- . \
+              ':(exclude,glob)**/package-lock.json' \
+              ':(exclude,glob)**/pnpm-lock.yaml'
+          } > security-diff.patch
+
       - name: Run security audit
         uses: anthropics/claude-code-action@f27be6b65a4652f08a2ba3cff79114829b588967 # v1.0.252
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # 渡さないと Claude GitHub App のトークンが使われ、上の permissions で権限を絞れない
           github_token: ${{ github.token }}
-          prompt: /security-audit security-report.md
+          prompt: /security-audit security-report.md ${{ needs.decide-scope.outputs.scope == 'diff' && 'security-diff.patch' || '' }}
           # --allowedTools は確認なしで使えるツールを決めるもので、ほかのツールを使えなくはしない。
           # サブエージェントが裏で動くと、この Action は完了を待たずに終わり、レポートが書かれないため、
           # --tools で使えるツール自体を絞る（anthropics/claude-code-action の Issue 1499）
           claude_args: |
             --model claude-opus-5-5
-            --max-turns 80
+            --max-turns 150
             --tools "Read,Glob,Grep,Write"
             --allowedTools "Read,Glob,Grep,Write"
             --disallowedTools "Bash,WebFetch,WebSearch"
@@ -115,7 +162,7 @@ jobs:
 
   # Issue を作る権限は、Claude が動かないこのジョブだけに与える
   report:
-    needs: audit
+    needs: [decide-scope, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -128,12 +175,15 @@ jobs:
 
       # Issue 本文の上限（65,536 文字）を超えないように切り詰める。
       # バイト単位で切ると日本語の途中で切れるため、壊れた末尾の文字を iconv で取り除く
+      # 次の点検が decide-scope でこのタイトルから記録を取り出すため、形式を変えるときは両方をそろえる
       - name: Create issue
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SCOPE_LABEL: ${{ needs.decide-scope.outputs.scope == 'diff' && '差分' || '全体' }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           head -c 60000 security-report.md | iconv -f UTF-8 -t UTF-8 -c > issue-body.md
           gh issue create \
-            --title "セキュリティ定期点検 $(TZ=Asia/Tokyo date +%Y-%m-%d)" \
+            --title "セキュリティ定期点検 $(TZ=Asia/Tokyo date +%Y-%m-%d)（${SCOPE_LABEL}、${HEAD_SHA}）" \
             --body-file issue-body.md
